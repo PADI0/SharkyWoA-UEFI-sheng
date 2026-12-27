@@ -62,6 +62,36 @@ typedef struct {
 STATIC EFI_HANDLE  mImage;
 UINT64 EFIAPI DarwinCurrentEl (VOID);
 VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
+
+STATIC
+VOID
+DarwinMark (
+  UINT64 Video[6],
+  UINTN  Slot,
+  UINT32 Color
+  )
+{
+  UINT8  *Fb;
+  UINTN  X;
+  UINTN  Row;
+  UINTN  Col;
+
+  if ((Video[0] == 0) || (Video[2] == 0) || (Video[3] == 0) || (Video[4] == 0)) { return; }
+  if (Slot >= 8) { return; }
+  X = Slot * 32;
+  if ((X + 24) > Video[3]) { return; }
+  Fb = (UINT8 *)(UINTN)Video[0];
+  for (Row = 0; Row < 24; Row++) {
+    UINT32 *Line = (UINT32 *)(Fb + Row * Video[2]) + X;
+    for (Col = 0; Col < 24; Col++) {
+      Line[Col] = Color;
+    }
+    for (Col = 0; Col < 96; Col += 64) {
+      __asm__ volatile ("dc civac, %0" :: "r" ((UINTN)Line + Col) : "memory");
+    }
+  }
+  __asm__ volatile ("dsb sy" ::: "memory");
+}
 VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
 
 #define READ_SYSREG(Name)  ({ UINT64 Value_; __asm__ volatile ("mrs %0, " #Name : "=r" (Value_)); Value_; })
@@ -1600,11 +1630,15 @@ Boot (
   DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
   DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green square in the bottom-right\ncorner marks the loader handoff before the kernel branch.\n"));
   DarwinShengPreEbsHandoff (CommandLine);
+  Print (L"DARWINBOOT: pre-EBS handoff done\n");
   for (Attempt = 0; Attempt < 3; Attempt++) {
+    Print (L"DARWINBOOT: EBS attempt %u\n", Attempt + 1);
     MapSize = Capacity;
     Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
     if (EFI_ERROR (Status)) {
       if (Attempt == 0) { goto Fail; }
+      Print (L"DARWINBOOT: GetMemoryMap failed %r\n", Status);
+      DarwinMark (Video, 6, 0xFF00FF00);
       CpuDeadLoop ();
     }
     // No boot service runs between this map and ExitBootServices, so the records and the tables describe the
@@ -1646,11 +1680,16 @@ Boot (
     if ((Excluded != NULL) &&
         !DescribeWindow (Map, MapSize, Stride, Address, WindowSize, HeadSize, Excluded, ExcludedCapacity, Args, &ExcludedCount)) {
       if (Attempt == 0) { Status = EFI_LOAD_ERROR; goto Fail; }
+      Print (L"DARWINBOOT: DescribeWindow failed attempt %u\n", Attempt + 1);
+      DarwinMark (Video, 3, 0xFFFF00FF);
       CpuDeadLoop ();
     }
+    Print (L"DARWINBOOT: window described, calling ExitBootServices\n");
     Status = gBS->ExitBootServices (mImage, Key);
     if (!EFI_ERROR (Status)) {
+      DarwinMark (Video, 0, 0xFF0000FF);
       if (Excluded == NULL) {
+        DarwinMark (Video, 1, 0xFFFFFF00);
         DarwinEnter (ArgsAddress, EntryAddress, Address, WindowSize, Video[0], Video[2] * Video[4]);
         CpuDeadLoop ();
       }
@@ -1662,11 +1701,15 @@ Boot (
         Cursor = DarwinRangeBase (Excluded, Index) + DarwinRangeSize (Excluded, Index);
       }
       if (Address + WindowSize > Cursor) { DarwinFlush (Cursor, Address + WindowSize - Cursor); }
+      DarwinMark (Video, 2, 0xFF00FFFF);
       DarwinEnter (ArgsAddress, EntryAddress, Address, HeadSize, Video[0], Video[2] * Video[4]);
       CpuDeadLoop ();
     }
-    if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
+    Print (L"DARWINBOOT: EBS failed status %r\n", Status);
+    if (Status != EFI_INVALID_PARAMETER) { DarwinMark (Video, 4, 0xFFFF0000); CpuDeadLoop (); }
   }
+  Print (L"DARWINBOOT: EBS exhausted\n");
+  DarwinMark (Video, 5, 0xFFFFFFFF);
   CpuDeadLoop ();
   return EFI_ABORTED;
 Fail:
